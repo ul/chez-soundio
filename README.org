@@ -47,7 +47,7 @@
 
 *** Enums
 
-    Chez Scheme FFI has no(ftype-ref SoundIoOutStream (layout channel_count) out-stream) representation for enums, we are going to make them
+    Chez Scheme FFI has no representation for enums, we are going to make them
     just =int= aliases.
 
 #+NAME: ftype-enums
@@ -275,7 +275,7 @@
 #+BEGIN_SRC scheme
   (define-foreign-procedure
     [soundio_backend_count ((* SoundIo)) int]
-    [soundio_backend_name (SoundIoBackend) int]
+    [soundio_backend_name (SoundIoBackend) string]
     [soundio_best_matching_channel_layout
      ((* SoundIoChannelLayout) ; preferred_layouts
       int                      ; preferred_layout_count
@@ -290,7 +290,7 @@
     [soundio_channel_layout_get_builtin (int) (* SoundIoChannelLayout)]
     [soundio_channel_layout_get_default (#|channel_count|# int) (* SoundIoChannelLayout)]
     [soundio_connect ((* SoundIo)) int]
-    [soundio_connect_backend ((* SoundIo) (* SoundIoBackend)) int]
+    [soundio_connect_backend ((* SoundIo) SoundIoBackend) int]
     [soundio_create () (* SoundIo)]
     [soundio_default_input_device_index ((* SoundIo)) int]
     [soundio_default_output_device_index ((* SoundIo)) int]
@@ -419,7 +419,7 @@
                      bridge-library-filename
                      bridge-source-filename))]
     [(i3le ti3le a6le ta6le)
-     (system (format "cc -O3 -fPIC -shared -Wl,-undefined -Wl,dynamic_lookup -I~a -lsoundio -o ~a ~a.c"
+     (system (format "cc -O3 -fPIC -shared -Wl,-undefined -Wl,dynamic_lookup -I~a -lsoundio -o ~a ~a"
                      scheme-headers-path
                      bridge-library-filename
                      bridge-source-filename))]
@@ -447,131 +447,205 @@
   ;; </build-bridge>
 #+END_SRC
 
+*** Stream state
+
+    The bridge keeps a small state record per stream in its =userdata= field: the
+    ring buffer to draw samples from, the first unrecoverable error reported by
+    libsoundio and a count of underflows. libsoundio calls our callbacks from
+    its own audio thread, which is not a Scheme thread, so the callbacks must
+    not call Scheme. They only update atomics, and the Scheme side reads them.
+
+#+NAME: bridge_state
+#+BEGIN_SRC c
+  // <bridge_state>
+  struct bridge_state {
+    struct SoundIoRingBuffer *ring_buffer;
+    atomic_int error;      // first unrecoverable stream error, 0 if none
+    atomic_int underflows; // times the device got less than it asked for
+  };
+
+  static void record_error(struct bridge_state *state, int err) {
+    int none = 0;
+    atomic_compare_exchange_strong(&state->error, &none, err);
+  }
+  // </bridge_state>
+#+END_SRC
+
 *** write_callback
 
     Heart of the bridge is custom =write_callback= which draws samples from ring
-    buffer passed to it via stream's =userdata= field. To avoid underflows we
-    fill stream with zeros if buffer has not enough data.
+    buffer. If the buffer has fewer frames than the device needs right now, we
+    play what we have and pad the rest with silence, counting an underflow.
+
+    Errors from =soundio_outstream_begin_write= and =soundio_outstream_end_write=
+    must not take the whole process down: a live coding session is worth more
+    than one buffer of audio. We record the error for the Scheme side and
+    return. =SoundIoErrorUnderflow= from =end_write= is not fatal, the stream
+    stays valid, so we only count it.
 
 #+NAME: write_callback
 #+BEGIN_SRC c
   // <write_callback>
   static void write_callback(struct SoundIoOutStream *outstream, int frame_count_min, int frame_count_max) {
-    struct SoundIoRingBuffer *ring_buffer = outstream->userdata;
-    struct SoundIoChannelArea *areas;
-    int frame_count;
-    int frames_left;
-    int err;
+    struct bridge_state *state = outstream->userdata;
+    struct SoundIoRingBuffer *ring_buffer = state->ring_buffer;
+    int bytes_per_frame = outstream->bytes_per_frame;
+    int bytes_per_sample = outstream->bytes_per_sample;
+    int channel_count = outstream->layout.channel_count;
 
     char *read_ptr = soundio_ring_buffer_read_ptr(ring_buffer);
-    int fill_bytes = soundio_ring_buffer_fill_count(ring_buffer);
-    int fill_count = fill_bytes / outstream->bytes_per_frame;
+    int fill_count = soundio_ring_buffer_fill_count(ring_buffer) / bytes_per_frame;
+    int read_count = frame_count_max < fill_count ? frame_count_max : fill_count;
+    int frames_left = read_count < frame_count_min ? frame_count_min : read_count;
+    int frames_read = 0;
 
-    if (frame_count_min > fill_count) {
-      <<fill-stream-with-zeros>>
+    if (read_count < frame_count_min)
+      atomic_fetch_add(&state->underflows, 1);
+
+    while (frames_left > 0) {
+      struct SoundIoChannelArea *areas;
+      int frame_count = frames_left;
+      int err;
+
+      if ((err = soundio_outstream_begin_write(outstream, &areas, &frame_count))) {
+        record_error(state, err);
+        break;
+      }
+      if (frame_count <= 0)
+        break;
+
+      for (int frame = 0; frame < frame_count; frame += 1) {
+        if (frames_read < read_count) {
+          for (int ch = 0; ch < channel_count; ch += 1) {
+            memcpy(areas[ch].ptr, read_ptr, bytes_per_sample);
+            areas[ch].ptr += areas[ch].step;
+            read_ptr += bytes_per_sample;
+          }
+          frames_read += 1;
+        } else {
+          for (int ch = 0; ch < channel_count; ch += 1) {
+            memset(areas[ch].ptr, 0, bytes_per_sample);
+            areas[ch].ptr += areas[ch].step;
+          }
+        }
+      }
+
+      if ((err = soundio_outstream_end_write(outstream))) {
+        if (err == SoundIoErrorUnderflow) {
+          atomic_fetch_add(&state->underflows, 1);
+        } else {
+          record_error(state, err);
+          break;
+        }
+      }
+
+      frames_left -= frame_count;
     }
 
-    <<copy-samples-from-buffer>>
-
-    soundio_ring_buffer_advance_read_ptr(ring_buffer, read_count * outstream->bytes_per_frame);
+    soundio_ring_buffer_advance_read_ptr(ring_buffer, frames_read * bytes_per_frame);
   }
   // </write_callback>
 #+END_SRC
 
-    libsoundio examples suggest to guard actual write to stream with checks.
+*** error and underflow callbacks
 
-#+NAME: begin-write
+    libsoundio's default =error_callback= calls =soundio_panic=, which aborts
+    the process. Some backends (ALSA, PulseAudio, JACK, WASAPI) call it when the
+    device goes away, so we replace it with one that records the error.
+    CoreAudio never calls it for output streams: an unplugged device just stops
+    asking for samples. The Scheme side detects that as a stall.
+
+    The same goes for =on_backend_disconnect=, whose default also panics. It is
+    only called from =soundio_flush_events= and =soundio_wait_events=, but we
+    call the former while opening a stream. We store the error in the
+    =SoundIo='s =userdata= and check it right after flushing events.
+
+#+NAME: bridge-callbacks
 #+BEGIN_SRC c
-  // <begin-write>
-  if ((err = soundio_outstream_begin_write(outstream, &areas, &frame_count))) {
-    fprintf(stderr, "begin_write: %s\n", soundio_strerror(err));
-    exit(1);
+  // <bridge-callbacks>
+  static void error_callback(struct SoundIoOutStream *outstream, int err) {
+    record_error(outstream->userdata, err);
   }
-  // </begin-write>
+
+  static void underflow_callback(struct SoundIoOutStream *outstream) {
+    struct bridge_state *state = outstream->userdata;
+    atomic_fetch_add(&state->underflows, 1);
+  }
+
+  static void on_backend_disconnect(struct SoundIo *soundio, int err) {
+    soundio->userdata = (void *)(intptr_t)err;
+  }
+  // </bridge-callbacks>
 #+END_SRC
 
-#+NAME: end-write
+*** Bridge API
+
+    =bridge_soundio_attach= must be called before =soundio_connect=.
+    =bridge_outstream_attach= allocates the stream state, sets sample format and
+    our callbacks; it must be called after =soundio_outstream_create= and before
+    =soundio_outstream_open=, and returns =SoundIoErrorNoMem= if allocation
+    fails. Ring buffer size depends on latency known only after opening, so it
+    is set separately with =bridge_outstream_set_ring_buffer= before the stream
+    is started.
+    =bridge_outstream_destroy= replaces =soundio_outstream_destroy= for such
+    streams: it frees the state after libsoundio guarantees that callbacks no
+    longer run. It doesn't destroy the ring buffer, which belongs to the caller.
+
+    =bridge_outstream_simulate_error= feeds an error into the real callback path,
+    so that recovery can be tested without unplugging hardware.
+
+#+NAME: bridge-api
 #+BEGIN_SRC c
-  // <end-write>
-  if ((err = soundio_outstream_end_write(outstream))) {
-    fprintf(stderr, "end_write: %s\n", soundio_strerror(err));
-    // REVIEW pthread_exit?
-    exit(1);
+  // <bridge-api>
+  EXPORT void bridge_soundio_attach(struct SoundIo *soundio) {
+    soundio->userdata = NULL;
+    soundio->on_backend_disconnect = on_backend_disconnect;
   }
-  // </end-write>
-#+END_SRC
 
-#+NAME: copy-samples-from-buffer
-#+BEGIN_SRC c
-  // <copy-samples-from-buffer>
-  int read_count = frame_count_max < fill_count ? frame_count_max : fill_count;
-  frames_left = read_count;
-
-  while (frames_left > 0) {
-    int frame_count = frames_left;
-
-    <<begin-write>>
-
-    if (frame_count <= 0)
-      break;
-
-    for (int frame = 0; frame < frame_count; frame += 1) {
-      for (int ch = 0; ch < outstream->layout.channel_count; ch += 1) {
-        memcpy(areas[ch].ptr, read_ptr, outstream->bytes_per_sample);
-        areas[ch].ptr += areas[ch].step;
-        read_ptr += outstream->bytes_per_sample;
-      }
-    }
-
-    <<end-write>>
-
-    frames_left -= frame_count;
+  EXPORT int bridge_soundio_error(struct SoundIo *soundio) {
+    return (int)(intptr_t)soundio->userdata;
   }
-  // </copy-samples-from-buffer>
-#+END_SRC
 
-#+NAME: fill-stream-with-zeros
-#+BEGIN_SRC c
-  // <fill-stream-with-zeros>
-  frames_left = frame_count_min;
-  for (;;) {
-    frame_count = frames_left;
-    if (!frame_count)
-      return;
-
-    <<begin-write>>
-
-    if (!frame_count)
-      return;
-    for (int frame = 0; frame < frame_count; frame += 1) {
-      for (int ch = 0; ch < outstream->layout.channel_count; ch += 1) {
-        memset(areas[ch].ptr, 0, outstream->bytes_per_sample);
-        areas[ch].ptr += areas[ch].step;
-      }
-    }
-
-    <<end-write>>
-
-    frames_left -= frame_count;
-  }
-  // </fill-stream-with-zeros>
-#+END_SRC
-
-*** bridge_outstream_attach_ring_buffer
-
-    It accepts =outstream= and =buffer= and sets =buffer= and our
-    =write_callback= to =outstream=.
-
-#+NAME: bridge_outstream_attach_ring_buffer
-#+BEGIN_SRC c
-  // <bridge_outstream_attach_ring_buffer>
-  EXPORT void bridge_outstream_attach_ring_buffer
-  (struct SoundIoOutStream *outstream, struct SoundIoRingBuffer *buffer) {
+  EXPORT int bridge_outstream_attach(struct SoundIoOutStream *outstream) {
+    struct bridge_state *state = calloc(1, sizeof(struct bridge_state));
+    if (!state)
+      return SoundIoErrorNoMem;
+    atomic_init(&state->error, 0);
+    atomic_init(&state->underflows, 0);
     outstream->format = SoundIoFormatFloat32NE;
-    outstream->userdata = buffer;
+    outstream->userdata = state;
     outstream->write_callback = write_callback;
+    outstream->error_callback = error_callback;
+    outstream->underflow_callback = underflow_callback;
+    return 0;
   }
-  // </bridge_outstream_attach_ring_buffer>
+
+  EXPORT void bridge_outstream_set_ring_buffer
+  (struct SoundIoOutStream *outstream, struct SoundIoRingBuffer *buffer) {
+    struct bridge_state *state = outstream->userdata;
+    state->ring_buffer = buffer;
+  }
+
+  EXPORT void bridge_outstream_destroy(struct SoundIoOutStream *outstream) {
+    struct bridge_state *state = outstream->userdata;
+    soundio_outstream_destroy(outstream);
+    free(state);
+  }
+
+  EXPORT int bridge_outstream_error(struct SoundIoOutStream *outstream) {
+    struct bridge_state *state = outstream->userdata;
+    return atomic_load(&state->error);
+  }
+
+  EXPORT int bridge_outstream_underflows(struct SoundIoOutStream *outstream) {
+    struct bridge_state *state = outstream->userdata;
+    return atomic_load(&state->underflows);
+  }
+
+  EXPORT void bridge_outstream_simulate_error(struct SoundIoOutStream *outstream, int err) {
+    outstream->error_callback(outstream, err);
+  }
+  // </bridge-api>
 #+END_SRC
 
 *** usleep
@@ -602,12 +676,42 @@
 
 *** Define foreign procedures in Scheme
 
+   Opening, starting and destroying streams may block for a while, longer when
+   a device is going away. Chez Scheme's collector needs every active thread to
+   reach a safe point, so a thread blocked in C would stall all other threads at
+   their next collection. These calls never call back into Scheme, so we declare
+   them =__collect_safe=, which deactivates the thread for the duration of the
+   call, as =usleep= does by hand.
+
 #+NAME: bridge-ffi
 #+BEGIN_SRC scheme
   ;; <bridge-ffi>
   (define-foreign-procedure
-    [bridge_outstream_attach_ring_buffer ((* SoundIoOutStream) (* SoundIoRingBuffer)) void]
+    [bridge_soundio_attach ((* SoundIo)) void]
+    [bridge_soundio_error ((* SoundIo)) int]
+    [bridge_outstream_attach ((* SoundIoOutStream)) int]
+    [bridge_outstream_set_ring_buffer ((* SoundIoOutStream) (* SoundIoRingBuffer)) void]
+    [bridge_outstream_error ((* SoundIoOutStream)) int]
+    [bridge_outstream_underflows ((* SoundIoOutStream)) int]
+    [bridge_outstream_simulate_error ((* SoundIoOutStream) int) void]
     [usleep (long #|seconds|# long #|microseconds|#) void])
+
+  (define-syntax define-blocking-procedure
+    (syntax-rules ()
+      [(_ [name c-name args result] ...)
+       (begin
+         (define name (foreign-procedure __collect_safe c-name args result))
+         ...)]))
+
+  (define-blocking-procedure
+    [soundio_connect* "soundio_connect" ((* SoundIo)) int]
+    [soundio_connect_backend* "soundio_connect_backend" ((* SoundIo) SoundIoBackend) int]
+    [soundio_flush_events* "soundio_flush_events" ((* SoundIo)) void]
+    [soundio_destroy* "soundio_destroy" ((* SoundIo)) void]
+    [soundio_outstream_open* "soundio_outstream_open" ((* SoundIoOutStream)) int]
+    [soundio_outstream_start* "soundio_outstream_start" ((* SoundIoOutStream)) int]
+    [soundio_outstream_pause* "soundio_outstream_pause" ((* SoundIoOutStream) boolean) int]
+    [bridge_outstream_destroy "bridge_outstream_destroy" ((* SoundIoOutStream)) void])
   ;; </bridge-ffi>
 #+END_SRC
 
@@ -618,187 +722,400 @@
   it. It would be good to have dedicated DS which will hold a bunch of pointers
   created on the way.
 
+  Devices come and go during a session: a USB interface gets unplugged, a
+  Bluetooth headset runs out of battery. When that happens the stream is dead
+  and the only way forward is to open a new one. That's why the record keeps
+  everything needed to reopen the default output device and carry on: the
+  =write-callback=, the backend, the sample rate and channel count we started
+  with, and the audio clock. The clock is kept as seconds rendered by previous
+  streams plus frames rendered by the current one, so time handed to
+  =write-callback= never jumps back, neither on reopen nor on stop and start.
+
+  =write-thread= holds a unique token of the running writer thread, or =#f=
+  when the stream is stopped. A writer exits as soon as the token changes, so
+  stopping and starting quickly never leaves two writers behind. The mutex
+  serialises the writer with =start-out-stream=, =stop-out-stream= and
+  =teardown-out-stream=; Chez Scheme mutexes are recursive, so nesting is fine.
+
 #+NAME: sound-out-record
 #+BEGIN_SRC scheme
   ;; <sound-out-record>
   (define-record-type sound-out
-    (fields stream
-            ring-buffer
+    (fields (mutable stream)         ; SoundIoOutStream, #f while reopening
+            (mutable ring-buffer)
             (mutable write-callback)
-            (mutable write-thread)))
+            (mutable write-thread)   ; token of the running writer or #f
+            (mutable started?)       ; soundio_outstream_start was called
+            (mutable sample-rate)    ; of the current (or last) stream
+            channel-count            ; channels write-callback is asked for
+            (mutable clock-base)     ; seconds rendered by previous streams
+            (mutable clock-frames)   ; frames rendered by the current stream
+            notify                   ; (lambda (message)) for stream trouble
+            backend                  ; libsoundio backend id, 0 is default
+            mutex))
   ;; </sound-out-record>
 #+END_SRC
 
-  Next step is to encapsulate all initialization routines.
+  A few constants and helpers. Error codes returned by libsoundio are turned
+  into Scheme errors with =check-error=. =char*->string= reads a C string, we
+  need it to show the device name.
 
-  As an experiment, let's go from the end to the beginning. Ultimate goal of
-  initialization is to have open output audio stream on default device. The
-  stream should have =write_callback= assigned but to be not started. We want to
-  ignit sound as a separate action. Also we want to return a bunch of pointers
-  packed into =sound-out= record to have access to them later: to start and stop
-  stream and to properly close and destroy stream.
-
-  =define-record-type= produced record constructor for us, just pass fields to
-  it:
-
-#+NAME: make-sound-out
+#+NAME: wrapper-helpers
 #+BEGIN_SRC scheme
-  ;; <make-sound-out>
-  (printf "Channels:\t~s\r\n" channel-count)
-  (printf "Sample rate:\t~s\r\n" sample-rate)
-  (printf "Latency:\t~s\r\n" latency)
-  (printf "Buffer:\t\t~s\r\n" buffer-size)
-  (make-sound-out out-stream ring-buffer write-callback #f)
-  ;; </make-sound-out>
+  ;; <wrapper-helpers>
+  (define sample-bytes (ftype-sizeof float))
+  (define polling-microseconds 1000)
+  (define soundio-error-streaming 8)
+
+  (define (check-error who err)
+    (unless (zero? err)
+      (error who (soundio_strerror err))))
+
+  (define (char*->string p)
+    (let ([address (ftype-pointer-address p)])
+      (let loop ([i 0] [bytes '()])
+        (let ([b (foreign-ref 'unsigned-8 address i)])
+          (if (fx= b 0)
+              (utf8->string (u8-list->bytevector (reverse bytes)))
+              (loop (fx+ i 1) (cons b bytes)))))))
+
+  (define (device-name out-stream)
+    (char*->string
+     (ftype-ref SoundIoDevice (name) (ftype-ref SoundIoOutStream (device) out-stream))))
+
+  (define (condition->string c)
+    (call-with-string-output-port
+     (lambda (port) (display-condition c port))))
+
+  (define (default-notify message)
+    (let ([port (console-error-port)])
+      (fprintf port "soundio: ~a~%" message)
+      (flush-output-port port)))
+  ;; </wrapper-helpers>
 #+END_SRC
 
-  Callbacks are set before stream start. We don't want user to bother with
-  pointer arithmetic and stuff, thus we wrap callbacks. Even more, threaded Chez
-  Scheme crashes when =write_callback= calls Scheme code. Thus we are going to
-  use ring buffer to build a bridge between systems. User's =write-callback=
-  will receive =timestamp= and =channel= and should return sample value.
-  =underflow-callback= is still to be implemented, because we moved to ring
-  buffer from direct callbacks which corrupted Scheme runtime.
+  Two parameters tune opening and failure detection. =out-stream-backend=
+  selects libsoundio backend, =#f= meaning the default one; ='dummy= is handy
+  for tests because it needs no sound card. =out-stream-stall-timeout= is how
+  long, in seconds, the device may stop taking samples before we consider it
+  gone. Both are read when the stream is opened or started.
 
-#+NAME: attach-buffer-to-stream
+#+NAME: wrapper-parameters
 #+BEGIN_SRC scheme
-  ;; <attach-buffer-to-stream>
-  (let* ([frame-size (ftype-sizeof float)]
-         [channel-count (ftype-ref SoundIoOutStream (layout channel_count) out-stream)]
-         [sample-rate (ftype-ref SoundIoOutStream (sample_rate) out-stream)]
-         [latency (ftype-ref SoundIoOutStream (software_latency) out-stream)]
-         [buffer-size (exact (ceiling (* latency sample-rate)))] ; in samples
-         [buffer-capacity (* buffer-size frame-size channel-count)] ; in bytes
-         [ring-buffer (soundio_ring_buffer_create sio buffer-capacity)])
-    (when (ftype-pointer-null? ring-buffer)
-      (error "soundio_ring_buffer_create" "out of memory"))
-    (bridge_outstream_attach_ring_buffer out-stream ring-buffer)
-    <<make-sound-out>>
-    )
-  ;; </attach-buffer-to-stream>
+  ;; <wrapper-parameters>
+  (define backends
+    '((#f . 0) (jack . 1) (pulseaudio . 2) (alsa . 3)
+      (coreaudio . 4) (wasapi . 5) (dummy . 6)))
+
+  (define out-stream-backend
+    (make-parameter
+     #f
+     (lambda (backend)
+       (unless (assq backend backends)
+         (error 'out-stream-backend "unknown backend" backend))
+       backend)))
+
+  (define out-stream-stall-timeout
+    (make-parameter
+     2.0
+     (lambda (seconds)
+       (unless (and (real? seconds) (positive? seconds))
+         (error 'out-stream-stall-timeout "expected positive number of seconds" seconds))
+       seconds)))
+  ;; </wrapper-parameters>
 #+END_SRC
 
-  It makes sense to attach buffer and return =sound-out= record if opening
-  stream was successful:
+  Opening a stream goes through a chain of libsoundio objects: =SoundIo=,
+  device, stream and ring buffer. Any step may fail, and since we may retry
+  opening every second while no device is around, every failure must release
+  what was created so far. Nested =guard=s do that in reverse order.
 
-#+NAME: try-open-stream
+  The bridge state is attached before =soundio_outstream_open=, because sample
+  format and callbacks must be set before opening. The ring buffer depends on
+  stream latency known only after opening, so it's set afterwards. Its
+  capacity is one software latency worth of frames.
+
+  When reopening we ask for the sample rate we had before, so that the user's
+  signals keep their pitch. The device may not support it, then we take the
+  nearest one.
+
+#+NAME: open-stream
 #+BEGIN_SRC scheme
-  ;; <try-open-stream>
-  (let ([err (soundio_outstream_open out-stream)])
-    (when (not (zero? err))
-      (error "soundio_outstream_open" (soundio_strerror err)))
-    (let ([err (ftype-ref SoundIoOutStream (layout_error) out-stream)])
-      (when (not (zero? err))
-        (error "soundio_outstream_open" (soundio_strerror err))))
-    <<attach-buffer-to-stream>>
-    )
-  ;; </try-open-stream>
+  ;; <open-stream>
+  (define (open-stream backend sample-rate)
+    (let ([sio (soundio_create)])
+      (when (ftype-pointer-null? sio)
+        (error "soundio_create" "out of memory"))
+      (guard (e [else (soundio_destroy* sio) (raise e)])
+        (bridge_soundio_attach sio)
+        (check-error "soundio_connect"
+                     (if (fx= backend 0)
+                         (soundio_connect* sio)
+                         (soundio_connect_backend* sio backend)))
+        (soundio_flush_events* sio)
+        (check-error "soundio_flush_events" (bridge_soundio_error sio))
+        (let ([idx (soundio_default_output_device_index sio)])
+          (when (< idx 0)
+            (error "soundio_default_output_device_index" "no output device found"))
+          (let ([device (soundio_get_output_device sio idx)])
+            (when (ftype-pointer-null? device)
+              (error "soundio_get_output_device" "out of memory"))
+            (guard (e [else (soundio_device_unref device) (raise e)])
+              (let ([out-stream (soundio_outstream_create device)])
+                (when (ftype-pointer-null? out-stream)
+                  (error "soundio_outstream_create" "out of memory"))
+                (guard (e [else (bridge_outstream_destroy out-stream) (raise e)])
+                  (check-error "bridge_outstream_attach" (bridge_outstream_attach out-stream))
+                  (when sample-rate
+                    (ftype-set! SoundIoOutStream (sample_rate) out-stream
+                                (soundio_device_nearest_sample_rate device sample-rate)))
+                  (check-error "soundio_outstream_open" (soundio_outstream_open* out-stream))
+                  (check-error "soundio_outstream_open"
+                               (ftype-ref SoundIoOutStream (layout_error) out-stream))
+                  (let* ([channel-count (ftype-ref SoundIoOutStream (layout channel_count) out-stream)]
+                         [rate (ftype-ref SoundIoOutStream (sample_rate) out-stream)]
+                         [latency (ftype-ref SoundIoOutStream (software_latency) out-stream)]
+                         [buffer-size (exact (ceiling (* latency rate)))] ; in frames
+                         [ring-buffer (soundio_ring_buffer_create
+                                       sio (* buffer-size channel-count sample-bytes))])
+                    (when (ftype-pointer-null? ring-buffer)
+                      (error "soundio_ring_buffer_create" "out of memory"))
+                    (bridge_outstream_set_ring_buffer out-stream ring-buffer)
+                    (values out-stream ring-buffer))))))))))
+  ;; </open-stream>
 #+END_SRC
 
-  Let's create stream before setting its callbacks:
+  Closing destroys everything in reverse order. =bridge_outstream_destroy=
+  waits until libsoundio stops calling our callbacks and frees bridge state.
 
-#+NAME: try-create-stream
+#+NAME: close-stream
 #+BEGIN_SRC scheme
-  ;; <try-create-stream>
-  (let ([out-stream (soundio_outstream_create device)])
-    (when (ftype-pointer-null? out-stream)
-      (error "soundio_outstream_create" "out of memory"))
-    <<try-open-stream>>
-    )
-  ;; </try-create-stream>
+  ;; <close-stream>
+  (define (close-stream out-stream ring-buffer)
+    (let* ([device (ftype-ref SoundIoOutStream (device) out-stream)]
+           [sio (ftype-ref SoundIoDevice (soundio) device)])
+      (bridge_outstream_destroy out-stream)
+      (soundio_ring_buffer_destroy ring-buffer)
+      (soundio_device_unref device)
+      (soundio_destroy* sio)))
+  ;; </close-stream>
 #+END_SRC
 
-  The same story with device, we need to obtain it before use:
+  Ultimate goal of initialization is to have open output audio stream on
+  default device, not started yet: we want to ignite sound as a separate
+  action. User's =write-callback= will receive =time= and =channel= and should
+  return sample value. Threaded Chez Scheme crashes when libsoundio's
+  =write_callback= calls Scheme code, thus a Scheme thread fills the ring
+  buffer and the C bridge copies from it.
 
-#+NAME: try-create-device
-#+BEGIN_SRC scheme
-  ;; <try-create-device>
-  (let ([idx (soundio_default_output_device_index sio)])
-    (when (< idx 0)
-      (error "soundio_default_output_device_index" "no output device found"))
-    (let ([device (soundio_get_output_device sio idx)])
-      (when (ftype-pointer-null? device)
-        (error "soundio_get_output_device" "out of memory"))
-      <<try-create-stream>>
-      ))
-  ;; </try-create-device>
-#+END_SRC
-
-  And sio instance is to be created and connected before device access. Note
-  flushing events.
-
-#+NAME: try-create-connect-sio
-#+BEGIN_SRC scheme
-  ;; <try-create-connect-sio>
-  (let ([sio (soundio_create)])
-    (when (ftype-pointer-null? sio)
-      (error "soundio_create" "out of memory"))
-    (let ([err (soundio_connect sio)])
-      (when (not (zero? err))
-        (error "soundio_connect" (soundio_strerror err)))
-      (soundio_flush_events sio)
-      <<try-create-device>>
-      ))
-  ;; </try-create-connect-sio>
-#+END_SRC
-
-  Now just give it a name =)
+  Optional =notify= receives a message string when the stream fails and when
+  it's back. By default messages go to the console error port.
 
 #+NAME: open-default-out-stream
 #+BEGIN_SRC scheme
   ;; <open-default-out-stream>
-  (define (open-default-out-stream write-callback)
-    <<try-create-connect-sio>>
-    )
+  (define open-default-out-stream
+    (case-lambda
+      [(write-callback) (open-default-out-stream write-callback default-notify)]
+      [(write-callback notify)
+       (let ([backend (cdr (assq (out-stream-backend) backends))])
+         (let-values ([(out-stream ring-buffer) (open-stream backend #f)])
+           (let ([channel-count (ftype-ref SoundIoOutStream (layout channel_count) out-stream)]
+                 [sample-rate (ftype-ref SoundIoOutStream (sample_rate) out-stream)]
+                 [latency (ftype-ref SoundIoOutStream (software_latency) out-stream)])
+             (printf "Device:\t\t~a\r\n" (device-name out-stream))
+             (printf "Channels:\t~s\r\n" channel-count)
+             (printf "Sample rate:\t~s\r\n" sample-rate)
+             (printf "Latency:\t~s\r\n" latency)
+             (make-sound-out out-stream ring-buffer write-callback #f #f
+                             sample-rate channel-count 0.0 0
+                             notify backend (make-mutex)))))]))
   ;; </open-default-out-stream>
 #+END_SRC
 
+  Writer thread fills all free space of the ring buffer with samples from
+  =write-callback=. If the device has more channels than we started with,
+  extra channels get silence; if fewer, extra channels are not rendered.
+
+#+NAME: fill-ring-buffer
+#+BEGIN_SRC scheme
+  ;; <fill-ring-buffer>
+  (define (fill-ring-buffer! sound-out out-stream)
+    (let* ([ring-buffer (sound-out-ring-buffer sound-out)]
+           [free-bytes (soundio_ring_buffer_free_count ring-buffer)]
+           [device-channels (ftype-ref SoundIoOutStream (layout channel_count) out-stream)]
+           [frame-bytes (fx* device-channels sample-bytes)]
+           [free-frames (fxquotient free-bytes frame-bytes)])
+      (and (fx> free-frames 0)
+           (let ([channels (fxmin device-channels (sound-out-channel-count sound-out))]
+                 [seconds-per-sample (inexact (/ (sound-out-sample-rate sound-out)))]
+                 [base (sound-out-clock-base sound-out)]
+                 [start (sound-out-clock-frames sound-out)]
+                 [write-ptr (ftype-pointer-address (soundio_ring_buffer_write_ptr ring-buffer))]
+                 [write-callback (sound-out-write-callback sound-out)])
+             (do ([frame 0 (fx+ frame 1)])
+                 ((fx= frame free-frames))
+               (let ([time (fl+ base (fl* (fixnum->flonum (fx+ start frame)) seconds-per-sample))]
+                     [offset (fx* frame frame-bytes)])
+                 (do ([channel 0 (fx+ channel 1)])
+                     ((fx= channel device-channels))
+                   (foreign-set! 'float write-ptr (fx+ offset (fx* channel sample-bytes))
+                                 (if (fx< channel channels)
+                                     (write-callback time channel)
+                                     0.0)))))
+             (soundio_ring_buffer_advance_write_ptr ring-buffer (fx* free-frames frame-bytes))
+             (sound-out-clock-frames-set! sound-out (fx+ start free-frames))
+             #t))))
+  ;; </fill-ring-buffer>
+#+END_SRC
+
+  The writer loop also watches the stream's health. A stream is in trouble
+  when the bridge recorded an error (ALSA, PulseAudio, JACK and WASAPI report
+  lost devices this way) or when the device stopped taking samples for
+  =out-stream-stall-timeout= seconds (CoreAudio just goes quiet). We count
+  idle polls rather than wall-clock time, so a laptop waking up from sleep
+  doesn't look like a stall. The timeout is never shorter than four software
+  latencies: a device with huge buffers legitimately pauses for that long.
+
+  If =write-callback= or =notify= raises, the writer reports it and exits,
+  leaving the stream stopped, so that =start-out-stream= can start a new
+  writer.
+
+#+NAME: write-loop
+#+BEGIN_SRC scheme
+  ;; <write-loop>
+  (define (latency-polls out-stream)
+    (exact (ceiling (/ (* 4e6 (ftype-ref SoundIoOutStream (software_latency) out-stream))
+                       polling-microseconds))))
+
+  (define (write-loop sound-out token stall-polls)
+    (guard (e [else
+               (with-mutex (sound-out-mutex sound-out)
+                 (when (eq? token (sound-out-write-thread sound-out))
+                   (sound-out-write-thread-set! sound-out #f)))
+               (guard (_ [else #f])
+                 ((sound-out-notify sound-out)
+                  (format "writer stopped, start the stream again: ~a"
+                          (condition->string e))))])
+      (watch-and-write sound-out token stall-polls)))
+
+  (define (watch-and-write sound-out token stall-polls)
+    (let loop ([idle-polls 0])
+      (let ([status
+             (with-mutex (sound-out-mutex sound-out)
+               (let ([out-stream (sound-out-stream sound-out)])
+                 (cond
+                  [(not (eq? token (sound-out-write-thread sound-out))) 'stopped]
+                  [(not out-stream) "no output stream"]
+                  [(let ([err (bridge_outstream_error out-stream)])
+                     (and (not (fx= err 0)) err))
+                   => (lambda (err) (format "stream error: ~a" (soundio_strerror err)))]
+                  [(fill-ring-buffer! sound-out out-stream) 'filled]
+                  [(fx>= idle-polls (fxmax stall-polls (latency-polls out-stream)))
+                   "output device stopped taking audio"]
+                  [else 'idle])))])
+        (case status
+          [(stopped) (void)]
+          [(filled) (loop 0)]
+          [(idle) (usleep 0 polling-microseconds) (loop (fx+ idle-polls 1))]
+          [else (recover! sound-out token status) (loop 0)]))))
+  ;; </write-loop>
+#+END_SRC
+
+  Recovery closes the broken stream and opens the default output device
+  again, retrying every second until it succeeds or the stream is stopped.
+  The clock is folded into =clock-base= first, so time continues where the
+  old stream left off. Reopening reports what changed: which device we're on
+  and whether its sample rate or channel count differ from before.
+
+#+NAME: recover
+#+BEGIN_SRC scheme
+  ;; <recover>
+  (define (start-stream! sound-out)
+    (let ([out-stream (sound-out-stream sound-out)])
+      (if (sound-out-started? sound-out)
+          (check-error "soundio_outstream_pause" (soundio_outstream_pause* out-stream #f))
+          (begin
+            (check-error "soundio_outstream_start" (soundio_outstream_start* out-stream))
+            (sound-out-started?-set! sound-out #t)))))
+
+  (define (close-current-stream! sound-out)
+    (let ([out-stream (sound-out-stream sound-out)])
+      (when out-stream
+        (sound-out-clock-base-set!
+         sound-out
+         (fl+ (sound-out-clock-base sound-out)
+              (fl* (fixnum->flonum (sound-out-clock-frames sound-out))
+                   (inexact (/ (sound-out-sample-rate sound-out))))))
+        (sound-out-clock-frames-set! sound-out 0)
+        (sound-out-stream-set! sound-out #f)
+        (sound-out-started?-set! sound-out #f)
+        (close-stream out-stream (sound-out-ring-buffer sound-out))
+        (sound-out-ring-buffer-set! sound-out #f))))
+
+  (define (reopen! sound-out)
+    (close-current-stream! sound-out)
+    (let ([old-rate (sound-out-sample-rate sound-out)]
+          [old-channels (sound-out-channel-count sound-out)])
+      (let-values ([(out-stream ring-buffer)
+                    (open-stream (sound-out-backend sound-out) old-rate)])
+        (let ([rate (ftype-ref SoundIoOutStream (sample_rate) out-stream)]
+              [channels (ftype-ref SoundIoOutStream (layout channel_count) out-stream)])
+          (sound-out-stream-set! sound-out out-stream)
+          (sound-out-ring-buffer-set! sound-out ring-buffer)
+          (sound-out-sample-rate-set! sound-out rate)
+          (start-stream! sound-out)
+          (string-append
+           (format "audio resumed on ~a" (device-name out-stream))
+           (if (= rate old-rate)
+               ""
+               (format "; sample rate changed from ~a to ~a Hz" old-rate rate))
+           (if (= channels old-channels)
+               ""
+               (format "; device has ~a channels instead of ~a" channels old-channels)))))))
+
+  (define (recover! sound-out token reason)
+    (let ([notify (sound-out-notify sound-out)])
+      (notify (format "~a; reopening default output device" reason))
+      (let retry ([reported? #f])
+        (let ([result
+               (with-mutex (sound-out-mutex sound-out)
+                 (if (eq? token (sound-out-write-thread sound-out))
+                     (guard (e [else e]) (reopen! sound-out))
+                     'stopped))])
+          (cond
+           [(eq? result 'stopped) (void)]
+           [(string? result) (notify result)]
+           [else
+            (unless reported?
+              (notify (format "can't open output device, retrying every second: ~a"
+                              (condition->string result))))
+            (usleep 1 0)
+            (retry #t)])))))
+  ;; </recover>
+#+END_SRC
+
   Now we need to be able start stream, stop stream and teardown our audio
-  subsytem. Starting and stopping stream require managing thread responsible
-  for calling our dsp function and filling ring buffer.
+  subsystem. Starting is a no-op if the stream is already running. libsoundio
+  wants =soundio_outstream_start= called once per stream, after that we
+  pause and unpause it. If there is no stream (it failed and was torn down), or
+  the stream doesn't start because its device went away while we were
+  stopped, the writer will open a new one.
 
 #+NAME: start-out-stream
 #+BEGIN_SRC scheme
   ;; <start-out-stream>
   (define (start-out-stream sound-out)
-    (let* ([frame-size (ftype-sizeof float)]
-           [out-stream (sound-out-stream sound-out)]
-           [channel-count (ftype-ref SoundIoOutStream (layout channel_count) out-stream)]
-           [sample-rate (ftype-ref SoundIoOutStream (sample_rate) out-stream)]
-           [seconds-per-sample (inexact (/ sample-rate))]
-           [ring-buffer (sound-out-ring-buffer sound-out)]
-           [polling-microseconds 1000]
-           [sample-number 0])
-      (sound-out-write-thread-set! sound-out (get-thread-id))
-      (fork-thread
-       (lambda ()
-         (let loop ()
-           (let ([write-callback (sound-out-write-callback sound-out)])
-             (when (sound-out-write-thread sound-out)
-               (let ([free-count (soundio_ring_buffer_free_count ring-buffer)])
-                 (if (zero? free-count)
-                     (begin
-                       (usleep 0 polling-microseconds)
-                       (loop))
-                     (let ([free-frames (/ free-count frame-size channel-count)]
-                           [write-ptr (ftype-pointer-address (soundio_ring_buffer_write_ptr ring-buffer))])
-                       (do ([frame 0 (+ frame 1)])
-                           ((= frame free-frames) 0)
-                         (let* ([sample-number (+ sample-number frame)]
-                                [time (fl* (fixnum->flonum sample-number) seconds-per-sample)])
-                           (do ([channel 0 (+ channel 1)])
-                               ((= channel channel-count) 0)
-                             (foreign-set!
-                              'float
-                              write-ptr
-                              (* (+ (* frame channel-count) channel) frame-size)
-                              (write-callback time channel))
-                             )))
-                       (soundio_ring_buffer_advance_write_ptr ring-buffer free-count)
-                       (set! sample-number (+ sample-number free-frames))
-                       (loop))
-                     )))))))
-      (soundio_outstream_start out-stream)))
+    (with-mutex (sound-out-mutex sound-out)
+      (unless (sound-out-write-thread sound-out)
+        (let ([token (list 'writer)]
+              [stall-polls (exact (ceiling (/ (* (out-stream-stall-timeout) 1e6)
+                                              polling-microseconds)))])
+          (sound-out-write-thread-set! sound-out token)
+          (fork-thread (lambda () (write-loop sound-out token stall-polls)))
+          (when (sound-out-stream sound-out)
+            (guard (e [else (close-current-stream! sound-out)])
+              (start-stream! sound-out)))))))
   ;; </start-out-stream>
 #+END_SRC
 
@@ -806,47 +1123,65 @@
 #+BEGIN_SRC scheme
   ;; <stop-out-stream>
   (define (stop-out-stream sound-out)
-    (sound-out-write-thread-set! sound-out #f)
-    (soundio_outstream_pause (sound-out-stream sound-out) #t))
+    (with-mutex (sound-out-mutex sound-out)
+      (when (sound-out-write-thread sound-out)
+        (sound-out-write-thread-set! sound-out #f)
+        (let ([out-stream (sound-out-stream sound-out)])
+          (when (and out-stream (sound-out-started? sound-out))
+            (soundio_outstream_pause* out-stream #t))))))
   ;; </stop-out-stream>
 #+END_SRC
 
-  Unmounting entire system require more actions. We are to destroy stream, unref
-  device, destroy sio and ring buffer.
+  Unmounting entire system stops the stream and destroys all libsoundio
+  objects. Don't call it from =write-callback=: the writer is still filling the
+  ring buffer which teardown destroys.
 
 #+NAME: teardown-out-stream
 #+BEGIN_SRC scheme
   ;; <teardown-out-stream>
   (define (teardown-out-stream sound-out)
-    (let* ([stream (sound-out-stream sound-out)]
-           [ring-buffer (sound-out-ring-buffer sound-out)]
-           [device (ftype-ref SoundIoOutStream (device) stream)]
-           [soundio (ftype-ref SoundIoDevice (soundio) device)])
-      (soundio_outstream_destroy stream)
-      (soundio_ring_buffer_destroy ring-buffer)
-      (soundio_device_unref device)
-      (soundio_destroy soundio)))
+    (with-mutex (sound-out-mutex sound-out)
+      (stop-out-stream sound-out)
+      (close-current-stream! sound-out)))
   ;; </teardown-out-stream>
 #+END_SRC
 
-#+NAME: channel-count
+  Channel count is the one the stream was opened with, =write-callback= is
+  never asked for other channels. Sample rate is the current stream's one.
+  Underflows are counted for the current stream: each one means the device
+  played some silence because the writer didn't keep up.
+
+#+NAME: stream-info
 #+BEGIN_SRC scheme
-  ;; <channel-count>
-  (define (channel-count sound-out)
-    (ftype-ref SoundIoOutStream
-               (layout channel_count)
-               (sound-out-stream sound-out)))
-  ;; </channel-count>
+  ;; <stream-info>
+  (define (channel-count sound-out) (sound-out-channel-count sound-out))
+
+  (define (sample-rate sound-out) (sound-out-sample-rate sound-out))
+
+  (define (out-stream-underflows sound-out)
+    (with-mutex (sound-out-mutex sound-out)
+      (let ([out-stream (sound-out-stream sound-out)])
+        (if out-stream (bridge_outstream_underflows out-stream) 0))))
+  ;; </stream-info>
 #+END_SRC
 
-#+NAME: sample-rate
+  To test recovery without unplugging hardware, =simulate-out-stream-failure=
+  breaks the current stream: ='error= feeds =SoundIoErrorStreaming= into the
+  bridge's error callback, as ALSA would on device loss; ='stall= pauses the
+  device behind the writer's back, as CoreAudio effectively does.
+
+#+NAME: simulate-out-stream-failure
 #+BEGIN_SRC scheme
-  ;; <sample-rate>
-  (define (sample-rate sound-out)
-    (ftype-ref SoundIoOutStream
-               (sample_rate)
-               (sound-out-stream sound-out)))
-  ;; </sample-rate>
+  ;; <simulate-out-stream-failure>
+  (define (simulate-out-stream-failure sound-out kind)
+    (with-mutex (sound-out-mutex sound-out)
+      (let ([out-stream (sound-out-stream sound-out)])
+        (when out-stream
+          (case kind
+            [(error) (bridge_outstream_simulate_error out-stream soundio-error-streaming)]
+            [(stall) (soundio_outstream_pause* out-stream #t)]
+            [else (error 'simulate-out-stream-failure "expected 'error or 'stall" kind)])))))
+  ;; </simulate-out-stream-failure>
 #+END_SRC
 
 ** Summa
@@ -857,12 +1192,19 @@
   <<init-bridge>>
   <<bridge-ffi>>
   <<sound-out-record>>
+  <<wrapper-helpers>>
+  <<wrapper-parameters>>
+  <<open-stream>>
+  <<close-stream>>
   <<open-default-out-stream>>
+  <<fill-ring-buffer>>
+  <<recover>>
+  <<write-loop>>
   <<start-out-stream>>
   <<stop-out-stream>>
   <<teardown-out-stream>>
-  <<channel-count>>
-  <<sample-rate>>
+  <<stream-info>>
+  <<simulate-out-stream-failure>>
   ;; </high-level-wrapper>
 #+END_SRC
 
@@ -970,6 +1312,10 @@ PERFORMANCE OF THIS SOFTWARE.
             teardown-out-stream
             sample-rate
             channel-count
+            out-stream-underflows
+            out-stream-backend
+            out-stream-stall-timeout
+            simulate-out-stream-failure
             usleep)
     (import (chezscheme))
     (include "soundio-ffi.ss")
@@ -987,6 +1333,8 @@ PERFORMANCE OF THIS SOFTWARE.
 
   #include <sys/select.h>
   #include <soundio/soundio.h>
+  #include <stdatomic.h>
+  #include <stdint.h>
   #include <stdio.h>
   #include <stdlib.h>
   #include <string.h>
@@ -994,7 +1342,9 @@ PERFORMANCE OF THIS SOFTWARE.
 
   #include "scheme.h"
 
+  <<bridge_state>>
   <<write_callback>>
-  <<bridge_outstream_attach_ring_buffer>>
+  <<bridge-callbacks>>
+  <<bridge-api>>
   <<usleep>>
 #+END_SRC

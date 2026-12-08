@@ -171,7 +171,7 @@
 
 (define-foreign-procedure
   [soundio_backend_count ((* SoundIo)) int]
-  [soundio_backend_name (SoundIoBackend) int]
+  [soundio_backend_name (SoundIoBackend) string]
   [soundio_best_matching_channel_layout
    ((* SoundIoChannelLayout) ; preferred_layouts
     int                      ; preferred_layout_count
@@ -186,7 +186,7 @@
   [soundio_channel_layout_get_builtin (int) (* SoundIoChannelLayout)]
   [soundio_channel_layout_get_default (#|channel_count|# int) (* SoundIoChannelLayout)]
   [soundio_connect ((* SoundIo)) int]
-  [soundio_connect_backend ((* SoundIo) (* SoundIoBackend)) int]
+  [soundio_connect_backend ((* SoundIo) SoundIoBackend) int]
   [soundio_create () (* SoundIo)]
   [soundio_default_input_device_index ((* SoundIo)) int]
   [soundio_default_output_device_index ((* SoundIo)) int]
